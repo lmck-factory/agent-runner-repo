@@ -56,7 +56,7 @@ jobs:
         env:
           FACTORY_PUSH_TOKEN: ${{ secrets.FACTORY_PUSH_TOKEN }}
           STAGE: requirements
-        run: bash scripts/checkout-agents.sh
+        run: git config list --global && bash scripts/checkout-agents.sh
       - name: Snapshot branch head (before)
         id: before
         env:
