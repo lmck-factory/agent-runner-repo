@@ -39,7 +39,7 @@ pushed state.
 | `TARGET_REPOS` | `["lmck-factory/demo-shop"]` | JSON array of target repos the pipeline runs against. |
 | `PIPELINE_MODEL` | `openrouter/anthropic/claude-sonnet-4.5` | Model passed to `opencode run -m`. |
 | `PIPELINE_MODEL_ENVVAR` | `OPENROUTER_API_KEY` | (optional) Provider key env var name; defaults to `OPENROUTER_API_KEY`. |
-| `OPENCODE_VERSION` | `1.x` | (optional) Pin the `opencode-ai` npm version; defaults to `latest`. |
+| `OPENCODE_VERSION` | `2.6.7` | (optional) OpenCode version passed to the installer's `--version`; defaults to the workflow's pinned v2. Must be a real v2 release (`2.x`) — v1 npm versions are rejected. |
 
 No model is pinned inside the agent workspaces on purpose — the pipeline owns
 model selection so one variable upgrades the whole factory.

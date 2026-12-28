@@ -36,7 +36,8 @@ docs/
 
 Each agent stage job:
 
-1. checks out **this** repo and installs OpenCode (`opencode-ai`);
+1. checks out **this** repo and installs OpenCode v2 (official installer,
+   version from `OPENCODE_VERSION`);
 2. clones the stage's agent workspace repo (e.g. `lmck-factory/backend-developer`)
    into `.factory/agents/<name>/` — the agent runs inside its workspace, so its
    `AGENTS.md`, `.opencode/` config, permissions and bundled skills apply;

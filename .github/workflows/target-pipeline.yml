@@ -29,10 +29,11 @@ env:
   DESIGN_FOLDER: docs/solution-design
   MODEL: ${{ vars.PIPELINE_MODEL || 'openrouter/auto' }}
   MODEL_ENVVAR: ${{ vars.PIPELINE_MODEL_ENVVAR || 'OPENROUTER_API_KEY' }}
-  # Pinned: 1.19.6 (picked up by `latest` on 2026-11-17) coincides with every
-  # 330-minute stage timeout since — suspected subagent-hang regression.
-  # 1.19.5 is the last release with a verifiably working critic loop.
-  OPENCODE_VERSION: ${{ vars.OPENCODE_VERSION || '1.19.5' }}
+  # Pinned v2: the v1 npm package `opencode-ai` has no 2.x — v2 ships only as
+  # the installer binary (curl https://opencode.ai/install), which appends
+  # ~/.opencode/bin to $GITHUB_PATH on GitHub Actions. Bump the pin only after
+  # a full pipeline run on the new version succeeds.
+  OPENCODE_VERSION: ${{ vars.OPENCODE_VERSION || '2.6.7' }}
   TIMEOUT_MIN: "330"
 
 jobs:
@@ -44,9 +45,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 26
       - name: Install OpenCode
-        run: npm install -g "opencode-ai@${OPENCODE_VERSION}"
+        run: curl -fsSL https://opencode.ai/install | bash -s -- --version "${OPENCODE_VERSION}"
       - name: Configure git auth for target clones
         env:
           FACTORY_PUSH_TOKEN: ${{ secrets.FACTORY_PUSH_TOKEN }}
@@ -95,9 +96,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 26
       - name: Install OpenCode
-        run: npm install -g "opencode-ai@${OPENCODE_VERSION}"
+        run: curl -fsSL https://opencode.ai/install | bash -s -- --version "${OPENCODE_VERSION}"
       - name: Configure git auth for target clones
         env:
           FACTORY_PUSH_TOKEN: ${{ secrets.FACTORY_PUSH_TOKEN }}
@@ -146,9 +147,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 26
       - name: Install OpenCode
-        run: npm install -g "opencode-ai@${OPENCODE_VERSION}"
+        run: curl -fsSL https://opencode.ai/install | bash -s -- --version "${OPENCODE_VERSION}"
       - name: Configure git auth for target clones
         env:
           FACTORY_PUSH_TOKEN: ${{ secrets.FACTORY_PUSH_TOKEN }}
@@ -197,9 +198,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 26
       - name: Install OpenCode
-        run: npm install -g "opencode-ai@${OPENCODE_VERSION}"
+        run: curl -fsSL https://opencode.ai/install | bash -s -- --version "${OPENCODE_VERSION}"
       - name: Configure git auth for target clones
         env:
           FACTORY_PUSH_TOKEN: ${{ secrets.FACTORY_PUSH_TOKEN }}

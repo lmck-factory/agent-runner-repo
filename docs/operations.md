@@ -33,16 +33,15 @@ rest of the budget. A healthy critic iteration has been observed silent for
 quiet longer.
 
 OpenCode itself is pinned by the workflow's `OPENCODE_VERSION` default
-(currently `1.19.5`). `latest` resolved to 1.19.6 on 2026-11-17 and every
-330-minute timeout since has coincided with it (suspected subagent-hang
-regression). Bump the pin only after a full pipeline run on the new version
-succeeds.
+(currently `2.6.7`, installed from `https://opencode.ai/install` — the v1 npm
+package `opencode-ai` has no 2.x, so v2 arrives only as an installer binary).
+Bump the pin only after a full pipeline run on the new version succeeds.
 
 ## Troubleshooting
 
 | Symptom | Likely cause / fix |
 | --- | --- |
-| Stage fails instantly on `opencode: command not found` | `opencode-ai` install failed (npm outage) or `OPENCODE_VERSION` pin is wrong. |
+| Stage fails instantly on `opencode: command not found` | The OpenCode installer failed (network/`opencode.ai` outage), `OPENCODE_VERSION` is not a real v2 release, or `~/.opencode/bin` never reached `$GITHUB_PATH`. |
 | Agent asks a question and stops | The agent only ever asks for the repo URL — if the prompt reached it malformed, check the stage log. |
 | `No requirements found …` in the design/backend/web stage | The upstream stage did not push its deliverables (check its run + the target repo). The agents' own hard gates will not let downstream improvise — fix the input and re-run the pipeline. |
 | `stage <X> delivered no commits` (assert step) | The agent exited 0 without pushing — most likely it ended on one of its own gates (no design / no requirements / missing concept material); the agent's stated reason is in the stage log. Fix the input and re-run. |

@@ -5,6 +5,6 @@
   "description": "OpenCode factory orchestrator: GitHub Actions pipeline that runs product-manager -> solution-architect -> backend-developer -> web-developer against each repo in TARGET_REPOS.",
   "type": "module",
   "engines": {
-    "node": ">=20"
+    "node": ">=26"
   }
 }
