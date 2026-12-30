@@ -34,4 +34,10 @@ fi
 
 git -C "$DEST" rev-parse HEAD >&2
 log "agent workspace $NAME ready at $DEST"
+
+# The reusable stage workflow has no per-stage AGENT_DIR of its own — it reads
+# this step output instead, so the stage<->workspace mapping stays here.
+if [ -n "${GITHUB_OUTPUT:-}" ]; then
+  echo "dir=$DEST" >> "$GITHUB_OUTPUT"
+fi
 echo "$DEST"

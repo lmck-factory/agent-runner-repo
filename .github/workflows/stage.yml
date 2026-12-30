@@ -1,0 +1,158 @@
+# =============================================================================
+# stage — one factory stage against one target repo. The reusable unit both
+# entry points share:
+#   * target-pipeline.yml chains four of these (requirements -> design ->
+#     backend -> web) per target — that chain is what factory-pipeline runs;
+#   * stage-<name>.yml calls exactly one of them, for manual single-stage runs.
+#
+# Inputs:
+#   target   target repo (owner/repo)
+#   stage    requirements | design | backend | web
+#
+# The job validates its inputs, installs OpenCode, clones the stage's agent
+# workspace, **preflights the stage's upstream folders on the target's default
+# branch** (so a stage run whose input stage never delivered fails in seconds
+# with «run the … stage first» instead of after an agent run), snapshots the
+# branch head, runs the agent, and asserts the branch actually advanced.
+# =============================================================================
+name: stage
+
+on:
+  workflow_call:
+    inputs:
+      target:
+        description: "Target repo (owner/repo)"
+        type: string
+        required: true
+      stage:
+        description: "Stage id (requirements|design|backend|web)"
+        type: string
+        required: true
+
+env:
+  TARGET: ${{ inputs.target }}
+  STAGE: ${{ inputs.stage }}
+  CONCEPT_FOLDER: docs/concept
+  REQ_FOLDER: docs/requirements
+  DESIGN_FOLDER: docs/solution-design
+  MODEL: ${{ vars.PIPELINE_MODEL || 'openrouter/auto' }}
+  MODEL_ENVVAR: ${{ vars.PIPELINE_MODEL_ENVVAR || 'OPENROUTER_API_KEY' }}
+  # Pinned v2: the v1 npm package `opencode-ai` has no 2.x — v2 ships only as
+  # the installer binary (curl https://opencode.ai/install), which appends
+  # ~/.opencode/bin to $GITHUB_PATH on GitHub Actions. Bump the pin only after
+  # a full pipeline run on the new version succeeds.
+  OPENCODE_VERSION: ${{ vars.OPENCODE_VERSION || '2.6.7' }}
+  TIMEOUT_MIN: "330"
+
+jobs:
+  stage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate inputs
+        run: |
+          set -euo pipefail
+          case "$STAGE" in
+            requirements|design|backend|web) ;;
+            *) echo "::error::unknown stage '$STAGE' — expected requirements|design|backend|web"; exit 1 ;;
+          esac
+          if ! [[ "$TARGET" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "::error::target must be 'owner/repo' (got '$TARGET')"
+            exit 1
+          fi
+          echo "stage=$STAGE target=$TARGET"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - name: Install OpenCode
+        run: curl -fsSL https://opencode.ai/install | bash -s -- --version "${OPENCODE_VERSION}"
+      - name: Configure git auth for target clones
+        env:
+          FACTORY_PUSH_TOKEN: ${{ secrets.FACTORY_PUSH_TOKEN }}
+        run: source scripts/lib.sh && configure_git_auth
+      - name: Checkout agent workspace
+        id: agents
+        env:
+          FACTORY_PUSH_TOKEN: ${{ secrets.FACTORY_PUSH_TOKEN }}
+        run: bash scripts/checkout-agents.sh
+      # Fail fast, before any agent time is spent, when the stage's own input
+      # stage never delivered to the target's default branch. Folder-level on
+      # purpose: the agents keep their own stricter hard gates (non-empty
+      # folders, factory-status.json), this only saves the round trip.
+      - name: Preflight upstream inputs
+        env:
+          GH_TOKEN: ${{ secrets.FACTORY_PUSH_TOKEN }}
+        run: |
+          set -euo pipefail
+          br=$(gh api "repos/${TARGET}" --jq .default_branch)
+
+          # True when <path> exists on the default branch and is not an empty
+          # folder (a plain file counts as one entry; 404 means "absent").
+          has_entry() {
+            local path="$1" entries
+            entries=$(gh api "repos/${TARGET}/contents/${path}?ref=${br}" \
+              --jq 'if type == "array" then length else 1 end' 2>/dev/null) || return 1
+            [ "${entries:-0}" -gt 0 ]
+          }
+
+          missing=""
+          hint=""
+          case "$STAGE" in
+            requirements)
+              if ! has_entry "$CONCEPT_FOLDER" && ! has_entry "${CONCEPT_FOLDER}.md"; then
+                missing="${CONCEPT_FOLDER}/ (or ${CONCEPT_FOLDER}.md)"
+                hint="add the concept material to the target repo"
+              fi
+              ;;
+            design)
+              has_entry "$REQ_FOLDER" || { missing="$REQ_FOLDER/"; hint="run the requirements stage first (stage-requirements / factory-pipeline)"; }
+              ;;
+            backend|web)
+              has_entry "$REQ_FOLDER" || missing="$REQ_FOLDER/"
+              has_entry "$DESIGN_FOLDER" || missing="${missing:+$missing, }$DESIGN_FOLDER/"
+              if [ -n "$missing" ]; then
+                hint="run the requirements and design stages first (stage-requirements, stage-design / factory-pipeline)"
+              fi
+              ;;
+          esac
+
+          if [ -n "$missing" ]; then
+            echo "::error::stage $STAGE has no input to work from on ${TARGET} (default branch ${br}): missing or empty ${missing}. ${hint}."
+            exit 1
+          fi
+          echo "preflight ok: $STAGE on ${TARGET}@${br}"
+      - name: Snapshot branch head (before)
+        id: before
+        env:
+          GH_TOKEN: ${{ secrets.FACTORY_PUSH_TOKEN }}
+        run: |
+          set -euo pipefail
+          br=$(gh api "repos/${TARGET}" --jq .default_branch)
+          sha=$(gh api "repos/${TARGET}/commits/${br}" --jq .sha)
+          echo "before: ${br} @ ${sha}"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+      - name: Run stage
+        env:
+          AGENT_DIR: ${{ steps.agents.outputs.dir }}
+          MODEL_KEY: ${{ secrets.OPENCODE_MODEL_API_KEY }}
+        run: bash scripts/run-stage.sh
+      - name: Assert stage delivered
+        env:
+          GH_TOKEN: ${{ secrets.FACTORY_PUSH_TOKEN }}
+          BEFORE_SHA: ${{ steps.before.outputs.sha }}
+        run: |
+          set -euo pipefail
+          br=$(gh api "repos/${TARGET}" --jq .default_branch)
+          sha=$(gh api "repos/${TARGET}/commits/${br}" --jq .sha)
+          echo "$STAGE: ${br} ${BEFORE_SHA} -> ${sha}"
+          if [ "$sha" = "$BEFORE_SHA" ]; then
+            if [ "$STAGE" = "requirements" ]; then
+              # Stage 1 is advisory: its upstream (the concept) is the operator's
+              # to supply, so a no-op run warns instead of failing the chain.
+              echo "::warning::stage requirements delivered no commits — the agent possibly ended on one of its own gates (see the stage log for its stated reason)"
+            else
+              echo "::error::stage $STAGE delivered no commits — the agent most likely ended on one of its own gates (see the stage log for its stated reason)"
+              exit 1
+            fi
+          fi

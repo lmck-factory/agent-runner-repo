@@ -1,16 +1,15 @@
 # =============================================================================
 # target-pipeline — one target repo through the four agent stages.
 #
-# Called by factory-pipeline (one call per target, isolated):
+# Called by factory-pipeline (one call per target, isolated). It is now only a
+# chain: every stage is a call into the shared stage.yml, which holds the
+# actual job (validate -> preflight -> run agent -> assert delivery).
+#
 #   requirements (product-manager)  ->  design (solution-architect)
 #   ->  backend (backend-developer)  ->  web (web-developer)
 #
-# Each stage clones its agent workspace from the matching lmck-factory repo,
-# runs `opencode run` under a timeout, and commits/pushes into the target repo
-# (the agents clone the target themselves from the --repo URL). After each
-# stage the job asserts the default branch actually advanced — a stage that
-# ends on one of its own gates exits 0 without delivering and fails here with
-# the agent's own stated reason in its log.
+# To run a single stage by hand, do not call this workflow — dispatch the
+# matching stage-<name>.yml entry point instead.
 # =============================================================================
 name: target-pipeline
 
@@ -22,220 +21,34 @@ on:
         type: string
         required: true
 
-env:
-  TARGET: ${{ inputs.target }}
-  CONCEPT_FOLDER: docs/concept
-  REQ_FOLDER: docs/requirements
-  DESIGN_FOLDER: docs/solution-design
-  MODEL: ${{ vars.PIPELINE_MODEL || 'openrouter/auto' }}
-  MODEL_ENVVAR: ${{ vars.PIPELINE_MODEL_ENVVAR || 'OPENROUTER_API_KEY' }}
-  # Pinned v2: the v1 npm package `opencode-ai` has no 2.x — v2 ships only as
-  # the installer binary (curl https://opencode.ai/install), which appends
-  # ~/.opencode/bin to $GITHUB_PATH on GitHub Actions. Bump the pin only after
-  # a full pipeline run on the new version succeeds.
-  OPENCODE_VERSION: ${{ vars.OPENCODE_VERSION || '2.6.7' }}
-  TIMEOUT_MIN: "330"
-
 jobs:
-  # ---------------------------------------------------------------------------
   requirements:
-    runs-on: ubuntu-latest
-    timeout-minutes: 355
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 26
-      - name: Install OpenCode
-        run: curl -fsSL https://opencode.ai/install | bash -s -- --version "${OPENCODE_VERSION}"
-      - name: Configure git auth for target clones
-        env:
-          FACTORY_PUSH_TOKEN: ${{ secrets.FACTORY_PUSH_TOKEN }}
-        run: source scripts/lib.sh && configure_git_auth
-      - name: Checkout agent workspace
-        env:
-          FACTORY_PUSH_TOKEN: ${{ secrets.FACTORY_PUSH_TOKEN }}
-          STAGE: requirements
-        run: git config list --global && bash scripts/checkout-agents.sh
-      - name: Snapshot branch head (before)
-        id: before
-        env:
-          GH_TOKEN: ${{ secrets.FACTORY_PUSH_TOKEN }}
-        run: |
-          set -euo pipefail
-          br=$(gh api "repos/${TARGET}" --jq .default_branch)
-          sha=$(gh api "repos/${TARGET}/commits/${br}" --jq .sha)
-          echo "before: ${br} @ ${sha}"
-          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
-      - name: Run requirements stage
-        env:
-          STAGE: requirements
-          AGENT_DIR: .factory/agents/product-manager
-          MODEL_KEY: ${{ secrets.OPENCODE_MODEL_API_KEY }}
-        run: bash scripts/run-stage.sh
-      - name: Assert stage delivered
-        env:
-          GH_TOKEN: ${{ secrets.FACTORY_PUSH_TOKEN }}
-          BEFORE_SHA: ${{ steps.before.outputs.sha }}
-        run: |
-          set -euo pipefail
-          br=$(gh api "repos/${TARGET}" --jq .default_branch)
-          sha=$(gh api "repos/${TARGET}/commits/${br}" --jq .sha)
-          echo "requirements: ${br} ${BEFORE_SHA} -> ${sha}"
-          if [ "$sha" = "$BEFORE_SHA" ]; then
-            echo "::warn::stage requirements delivered no commits — the agent possibly ended on one of its own gates (see the stage log for its stated reason)"
-            # exit 0
-          fi
+    uses: ./.github/workflows/stage.yml
+    with:
+      target: ${{ inputs.target }}
+      stage: requirements
+    secrets: inherit
 
-  # ---------------------------------------------------------------------------
   design:
     needs: requirements
-    runs-on: ubuntu-latest
-    timeout-minutes: 355
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 26
-      - name: Install OpenCode
-        run: curl -fsSL https://opencode.ai/install | bash -s -- --version "${OPENCODE_VERSION}"
-      - name: Configure git auth for target clones
-        env:
-          FACTORY_PUSH_TOKEN: ${{ secrets.FACTORY_PUSH_TOKEN }}
-        run: source scripts/lib.sh && configure_git_auth
-      - name: Checkout agent workspace
-        env:
-          FACTORY_PUSH_TOKEN: ${{ secrets.FACTORY_PUSH_TOKEN }}
-          STAGE: design
-        run: bash scripts/checkout-agents.sh
-      - name: Snapshot branch head (before)
-        id: before
-        env:
-          GH_TOKEN: ${{ secrets.FACTORY_PUSH_TOKEN }}
-        run: |
-          set -euo pipefail
-          br=$(gh api "repos/${TARGET}" --jq .default_branch)
-          sha=$(gh api "repos/${TARGET}/commits/${br}" --jq .sha)
-          echo "before: ${br} @ ${sha}"
-          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
-      - name: Run design stage
-        env:
-          STAGE: design
-          AGENT_DIR: .factory/agents/solution-architect
-          MODEL_KEY: ${{ secrets.OPENCODE_MODEL_API_KEY }}
-        run: bash scripts/run-stage.sh
-      - name: Assert stage delivered
-        env:
-          GH_TOKEN: ${{ secrets.FACTORY_PUSH_TOKEN }}
-          BEFORE_SHA: ${{ steps.before.outputs.sha }}
-        run: |
-          set -euo pipefail
-          br=$(gh api "repos/${TARGET}" --jq .default_branch)
-          sha=$(gh api "repos/${TARGET}/commits/${br}" --jq .sha)
-          echo "design: ${br} ${BEFORE_SHA} -> ${sha}"
-          if [ "$sha" = "$BEFORE_SHA" ]; then
-            echo "::error::stage design delivered no commits — the agent most likely ended on one of its own gates (see the stage log for its stated reason)"
-            exit 1
-          fi
+    uses: ./.github/workflows/stage.yml
+    with:
+      target: ${{ inputs.target }}
+      stage: design
+    secrets: inherit
 
-  # ---------------------------------------------------------------------------
   backend:
     needs: design
-    runs-on: ubuntu-latest
-    timeout-minutes: 355
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 26
-      - name: Install OpenCode
-        run: curl -fsSL https://opencode.ai/install | bash -s -- --version "${OPENCODE_VERSION}"
-      - name: Configure git auth for target clones
-        env:
-          FACTORY_PUSH_TOKEN: ${{ secrets.FACTORY_PUSH_TOKEN }}
-        run: source scripts/lib.sh && configure_git_auth
-      - name: Checkout agent workspace
-        env:
-          FACTORY_PUSH_TOKEN: ${{ secrets.FACTORY_PUSH_TOKEN }}
-          STAGE: backend
-        run: bash scripts/checkout-agents.sh
-      - name: Snapshot branch head (before)
-        id: before
-        env:
-          GH_TOKEN: ${{ secrets.FACTORY_PUSH_TOKEN }}
-        run: |
-          set -euo pipefail
-          br=$(gh api "repos/${TARGET}" --jq .default_branch)
-          sha=$(gh api "repos/${TARGET}/commits/${br}" --jq .sha)
-          echo "before: ${br} @ ${sha}"
-          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
-      - name: Run backend stage
-        env:
-          STAGE: backend
-          AGENT_DIR: .factory/agents/backend-developer
-          MODEL_KEY: ${{ secrets.OPENCODE_MODEL_API_KEY }}
-        run: bash scripts/run-stage.sh
-      - name: Assert stage delivered
-        env:
-          GH_TOKEN: ${{ secrets.FACTORY_PUSH_TOKEN }}
-          BEFORE_SHA: ${{ steps.before.outputs.sha }}
-        run: |
-          set -euo pipefail
-          br=$(gh api "repos/${TARGET}" --jq .default_branch)
-          sha=$(gh api "repos/${TARGET}/commits/${br}" --jq .sha)
-          echo "backend: ${br} ${BEFORE_SHA} -> ${sha}"
-          if [ "$sha" = "$BEFORE_SHA" ]; then
-            echo "::error::stage backend delivered no commits — the agent most likely ended on one of its own gates (see the stage log for its stated reason)"
-            exit 1
-          fi
+    uses: ./.github/workflows/stage.yml
+    with:
+      target: ${{ inputs.target }}
+      stage: backend
+    secrets: inherit
 
-  # ---------------------------------------------------------------------------
   web:
     needs: backend
-    runs-on: ubuntu-latest
-    timeout-minutes: 355
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 26
-      - name: Install OpenCode
-        run: curl -fsSL https://opencode.ai/install | bash -s -- --version "${OPENCODE_VERSION}"
-      - name: Configure git auth for target clones
-        env:
-          FACTORY_PUSH_TOKEN: ${{ secrets.FACTORY_PUSH_TOKEN }}
-        run: source scripts/lib.sh && configure_git_auth
-      - name: Checkout agent workspace
-        env:
-          FACTORY_PUSH_TOKEN: ${{ secrets.FACTORY_PUSH_TOKEN }}
-          STAGE: web
-        run: bash scripts/checkout-agents.sh
-      - name: Snapshot branch head (before)
-        id: before
-        env:
-          GH_TOKEN: ${{ secrets.FACTORY_PUSH_TOKEN }}
-        run: |
-          set -euo pipefail
-          br=$(gh api "repos/${TARGET}" --jq .default_branch)
-          sha=$(gh api "repos/${TARGET}/commits/${br}" --jq .sha)
-          echo "before: ${br} @ ${sha}"
-          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
-      - name: Run web stage
-        env:
-          STAGE: web
-          AGENT_DIR: .factory/agents/web-developer
-          MODEL_KEY: ${{ secrets.OPENCODE_MODEL_API_KEY }}
-        run: bash scripts/run-stage.sh
-      - name: Assert stage delivered
-        env:
-          GH_TOKEN: ${{ secrets.FACTORY_PUSH_TOKEN }}
-          BEFORE_SHA: ${{ steps.before.outputs.sha }}
-        run: |
-          set -euo pipefail
-          br=$(gh api "repos/${TARGET}" --jq .default_branch)
-          sha=$(gh api "repos/${TARGET}/commits/${br}" --jq .sha)
-          echo "web: ${br} ${BEFORE_SHA} -> ${sha}"
-          if [ "$sha" = "$BEFORE_SHA" ]; then
-            echo "::error::stage web delivered no commits — the agent most likely ended on one of its own gates (see the stage log for its stated reason)"
-            exit 1
-          fi
+    uses: ./.github/workflows/stage.yml
+    with:
+      target: ${{ inputs.target }}
+      stage: web
+    secrets: inherit

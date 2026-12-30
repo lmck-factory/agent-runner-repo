@@ -61,7 +61,12 @@ What the agents deliver into the target is specified in
 
 ## 5. Verify
 
-- `gh workflow list` shows `factory-pipeline` and (in runs) the per-target
-  `target-pipeline`.
+- `gh workflow list` shows `factory-pipeline` plus the four single-stage entry
+  points `stage-requirements`, `stage-design`, `stage-backend`, `stage-web`.
+  (`target-pipeline` and `stage.yml` are `workflow_call`-only, so they appear
+  only inside a run, not in the list.)
 - Dispatch `factory-pipeline` → it plans a matrix over every repo in
   `TARGET_REPOS`, one `target-pipeline` chain per repo.
+- Dispatch a single stage, e.g.
+  `gh workflow run stage-requirements.yml -f target=<owner>/<repo>` → one
+  `stage` job for that target only.

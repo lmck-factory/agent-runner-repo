@@ -1,0 +1,76 @@
+# =============================================================================
+# stage-requirements — run ONLY stage 1 (product-manager -> docs/requirements/)
+# against a target repo, on demand. Independent of the other stages: no design,
+# backend or web job runs, and nothing upstream runs for you.
+#
+#   gh workflow run stage-requirements.yml                          # every target in vars.TARGET_REPOS
+#   gh workflow run stage-requirements.yml -f target=owner/repo     # exactly one target
+#
+# A target left blank expands to vars.TARGET_REPOS (validated first), so this
+# doubles as "re-run just the requirements stage across the whole fleet".
+# Runs share the factory-<target> concurrency group with factory-pipeline:
+# stage runs on the same target queue instead of pushing concurrently.
+# =============================================================================
+name: stage-requirements
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Target repo (owner/repo); blank = every repo in vars.TARGET_REPOS"
+        required: false
+        type: string
+        default: ""
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      targets: ${{ steps.resolve.outputs.targets }}
+    steps:
+      - name: Resolve target list
+        id: resolve
+        env:
+          TARGET: ${{ inputs.target }}
+          TARGET_REPOS: ${{ vars.TARGET_REPOS }}
+        run: |
+          set -euo pipefail
+          if [ -n "$TARGET" ]; then
+            if ! [[ "$TARGET" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+              echo "::error::target must be 'owner/repo' (got '$TARGET')"
+              exit 1
+            fi
+            if [ -n "$TARGET_REPOS" ] && jq -e 'type == "array"' <<<"$TARGET_REPOS" >/dev/null 2>&1; then
+              jq -e --arg t "$TARGET" 'index($t) != null' <<<"$TARGET_REPOS" >/dev/null \
+                || echo "::warning::$TARGET is not listed in vars.TARGET_REPOS — running it anyway"
+            fi
+            # -c is load-bearing: $GITHUB_OUTPUT takes one line per value.
+            targets=$(jq -Rcn --arg t "$TARGET" '[$t]')
+          else
+            if [ -z "$TARGET_REPOS" ]; then
+              echo "::error::vars.TARGET_REPOS is not set — pass -f target=owner/repo or define the repository variable"
+              exit 1
+            fi
+            if ! jq -e 'type == "array" and length > 0 and all(.[]; type == "string")' <<<"$TARGET_REPOS" >/dev/null 2>&1; then
+              echo "::error::vars.TARGET_REPOS must be a non-empty JSON array of 'owner/repo' strings (got: ${TARGET_REPOS})"
+              exit 1
+            fi
+            targets=$(jq -c . <<<"$TARGET_REPOS")
+          fi
+          echo "targets=${targets}"
+          echo "targets=${targets}" >> "$GITHUB_OUTPUT"
+
+  run_stage:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.targets) }}
+    concurrency:
+      group: factory-${{ matrix.target }}
+      cancel-in-progress: false
+    uses: ./.github/workflows/stage.yml
+    with:
+      target: ${{ matrix.target }}
+      stage: requirements
+    secrets: inherit
