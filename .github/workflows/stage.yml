@@ -43,6 +43,12 @@ env:
   # a full pipeline run on the new version succeeds.
   OPENCODE_VERSION: ${{ vars.OPENCODE_VERSION || '2.6.7' }}
   TIMEOUT_MIN: "330"
+  # Resumable runs: resume-state.sh packs the target clone (.work) and the
+  # OpenCode session history into this dir on an interrupted run; the next run
+  # restores it (actions/cache first, the resume-<stage>-<target> artifact as
+  # fallback) and run-stage.sh continues the restored session. Same expression
+  # as the cache key / artifact name below — keep the three in sync.
+  RESUME_ROOT: .factory/resume/${{ inputs.stage }}-${{ replace(inputs.target, '/', '-') }}
 
 jobs:
   stage:
@@ -132,6 +138,27 @@ jobs:
           sha=$(gh api "repos/${TARGET}/commits/${br}" --jq .sha)
           echo "before: ${br} @ ${sha}"
           echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+      # Restore the previous run's checkpoint (target clone + OpenCode session
+      # history) when one exists, so an interrupted stage resumes instead of
+      # starting over. actions/cache/restore brings back the newest matching
+      # checkpoint (restore-keys prefix); when it left nothing behind,
+      # resume-state.sh falls back to the resume-<stage>-<target> artifact of
+      # an earlier failed run. The agent's Phase 1 rules then continue the
+      # dirty clone / WIP branch it finds, and run-stage.sh continues the
+      # restored session with `opencode run --continue`.
+      - name: Restore resume state
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.RESUME_ROOT }}
+          key: factory-resume-${{ inputs.stage }}-${{ replace(inputs.target, '/', '-') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            factory-resume-${{ inputs.stage }}-${{ replace(inputs.target, '/', '-') }}-
+          fail-on-cache-miss: false
+      - name: Unpack resume state
+        env:
+          GH_TOKEN: ${{ secrets.FACTORY_PUSH_TOKEN }}
+          AGENT_DIR: ${{ steps.agents.outputs.dir }}
+        run: bash scripts/resume-state.sh restore
       - name: Run stage
         env:
           AGENT_DIR: ${{ steps.agents.outputs.dir }}
@@ -158,3 +185,41 @@ jobs:
               exit 1
             fi
           fi
+      # End-of-run bookkeeping, on success and on failure alike:
+      #   * stage delivered (default branch advanced)  -> purge the checkpoints
+      #     of this stage+target and leave a delivered marker, so the next run
+      #     starts clean instead of resuming already-delivered work;
+      #   * stage interrupted (credit exhaustion, timeout, stall, cancel, gate)
+      #     -> pack the target clone (.work, dirty and untracked work included)
+      #     and the OpenCode session history into $RESUME_ROOT; `saved=true`
+      #     gates the cache save and artifact upload below.
+      # Both outcomes are best-effort from the job's point of view: a failure
+      # here must not re-red a delivered stage, and on an already-failed stage
+      # it only adds a visible note.
+      - name: Checkpoint run state
+        if: always()
+        id: checkpoint
+        env:
+          GH_TOKEN: ${{ secrets.FACTORY_PUSH_TOKEN }}
+          BEFORE_SHA: ${{ steps.before.outputs.sha }}
+          AGENT_DIR: ${{ steps.agents.outputs.dir }}
+        run: bash scripts/resume-state.sh finish
+      # The cache is the fast path (automatic restore-keys match next run);
+      # the artifact is the eviction-proof fallback (GitHub evicts caches after
+      # 7 days idle / the repo's 10 GB cache quota — artifacts live 90 days).
+      - name: Cache resume state
+        if: ${{ always() && steps.checkpoint.outputs.saved == 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.RESUME_ROOT }}
+          key: factory-resume-${{ inputs.stage }}-${{ replace(inputs.target, '/', '-') }}-${{ github.run_id }}-${{ github.run_attempt }}
+        continue-on-error: true
+      - name: Upload resume state artifact
+        if: ${{ always() && steps.checkpoint.outputs.saved == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: resume-${{ inputs.stage }}-${{ replace(inputs.target, '/', '-') }}
+          path: ${{ env.RESUME_ROOT }}
+          retention-days: 90
+          if-no-files-found: warn
+        continue-on-error: true

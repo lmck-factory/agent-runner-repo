@@ -10,6 +10,12 @@ unset NODE_OPTIONS VSCODE_INSPECTOR_OPTIONS
 log()  { echo "[factory] $*" >&2; }
 die()  { echo "[factory][error] $*" >&2; exit 1; }
 
+# owner/repo -> owner-repo: one safe token for cache keys, artifact names and
+# checkpoint folder names (GitHub expressions cannot be used inside scripts).
+target_slug() {
+  printf '%s' "${1//\//-}"
+}
+
 require_env() {
   local name
   for name in "$@"; do
