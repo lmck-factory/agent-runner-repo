@@ -136,6 +136,8 @@ jobs:
         env:
           AGENT_DIR: ${{ steps.agents.outputs.dir }}
           MODEL_KEY: ${{ secrets.OPENCODE_MODEL_API_KEY }}
+          WEBSEARCH_KEY: ${{ secrets.OPENCODE_WEBSEARCH_API_KEY }}
+          WEBSEARCH_PROVIDER: ${{ vars.WEBSEARCH_PROVIDER || 'exa' }}
         run: bash scripts/run-stage.sh
       - name: Assert stage delivered
         env:

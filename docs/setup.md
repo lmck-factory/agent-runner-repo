@@ -31,6 +31,7 @@ pushed state.
 | --- | --- |
 | `FACTORY_PUSH_TOKEN` | Fine-grained PAT (or classic `repo` PAT) with **Contents: read/write** on the agent repos **and all target repos**. Used to clone private agent repos and authenticate the agents' own target clones/pushes. |
 | `OPENCODE_MODEL_API_KEY` | API key for the model provider named by `PIPELINE_MODEL` (e.g. an OpenRouter key). Exported to the agent run as the provider expects. |
+| `OPENCODE_WEBSEARCH_API_KEY` | API key for the web search provider (an [Exa](https://exa.ai) key by default). **Required** — without it the stage fails fast; a run with a provider but no key (or no provider at all) makes the agent's `websearch` tool raise an interactive provider-chooser form that non-interactive `opencode run` cancels fatally (`Cancelled a request for input this run cannot answer: Web Search`, exit 1). |
 
 ## 3. This repo's variables
 
@@ -40,6 +41,7 @@ pushed state.
 | `PIPELINE_MODEL` | `openrouter/anthropic/claude-sonnet-4.5` | Model passed to `opencode run -m`. |
 | `PIPELINE_MODEL_ENVVAR` | `OPENROUTER_API_KEY` | (optional) Provider key env var name; defaults to `OPENROUTER_API_KEY`. |
 | `OPENCODE_VERSION` | `2.6.7` | (optional) OpenCode version passed to the installer's `--version`; defaults to the workflow's pinned v2. Must be a real v2 release (`2.x`) — v1 npm versions are rejected. |
+| `WEBSEARCH_PROVIDER` | `exa` | (optional) Web search provider id (`exa`\|`tavily`\|`firecrawl`\|`parallel`\|`tinyfish`); defaults to `exa`. **Must match `websearch.provider` in each workspace's `.opencode/opencode.json`** — the config wins, so changing this alone leaves the run exporting a key the selected provider never reads. |
 
 No model is pinned inside the agent workspaces on purpose — the pipeline owns
 model selection so one variable upgrades the whole factory.

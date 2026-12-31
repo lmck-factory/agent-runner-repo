@@ -11,6 +11,14 @@
 #   MODEL            model reference for `opencode run -m` (e.g. openrouter/...)
 #   MODEL_KEY        API key for the model's provider
 #   MODEL_ENVVAR     provider key env var name (default OPENROUTER_API_KEY)
+#   WEBSEARCH_KEY    API key for the web search provider — required: without a
+#                    pre-selected provider AND its key, the agent's websearch
+#                    tool raises an interactive provider-chooser form, which
+#                    non-interactive `opencode run` cancels fatally (exit 1)
+#   WEBSEARCH_PROVIDER  web search provider id (default exa) — exported under
+#                    the env var that provider expects. Must match the
+#                    `websearch.provider` value in the workspace's
+#                    .opencode/opencode.json (config wins over this variable)
 #   TIMEOUT_MIN      internal timeout in minutes (default 330; the job's own
 #                    timeout-minutes must be larger so the timeout error prints)
 #   STALL_MIN        abort with exit 137 when the stage produces no output for
@@ -20,7 +28,7 @@ set -euo pipefail
 # shellcheck source=lib.sh
 . "$(dirname "$0")/lib.sh"
 
-require_env STAGE AGENT_DIR TARGET MODEL MODEL_KEY
+require_env STAGE AGENT_DIR TARGET MODEL MODEL_KEY WEBSEARCH_KEY
 CONCEPT_FOLDER="${CONCEPT_FOLDER:-docs/concept}"
 REQ_FOLDER="${REQ_FOLDER:-docs/requirements}"
 DESIGN_FOLDER="${DESIGN_FOLDER:-docs/solution-design}"
@@ -49,9 +57,23 @@ prompt_for_stage() {
 # Export the provider key under the env var the selected provider expects.
 export "${MODEL_ENVVAR}=${MODEL_KEY}"
 
+# Same for the web search provider. The env var name must match the provider:
+# opencode reads `websearch.provider` from the workspace config and looks the
+# key up under that provider's own env var.
+WEBSEARCH_PROVIDER="${WEBSEARCH_PROVIDER:-exa}"
+case "$WEBSEARCH_PROVIDER" in
+  exa)      WEBSEARCH_ENVVAR="EXA_API_KEY" ;;
+  tavily)   WEBSEARCH_ENVVAR="TAVILY_API_KEY" ;;
+  firecrawl) WEBSEARCH_ENVVAR="FIRECRAWL_API_KEY" ;;
+  parallel) WEBSEARCH_ENVVAR="PARALLEL_API_KEY" ;;
+  tinyfish) WEBSEARCH_ENVVAR="TINYFISH_API_KEY" ;;
+  *) die "unknown WEBSEARCH_PROVIDER '$WEBSEARCH_PROVIDER' — expected exa|tavily|firecrawl|parallel|tinyfish" ;;
+esac
+export "${WEBSEARCH_ENVVAR}=${WEBSEARCH_KEY}"
+
 cd "$AGENT_DIR"
 PROMPT="$(prompt_for_stage "$STAGE")"
-log "running stage=$STAGE agent_dir=$AGENT_DIR model=$MODEL"
+log "running stage=$STAGE agent_dir=$AGENT_DIR model=$MODEL websearch=$WEBSEARCH_PROVIDER"
 log "prompt=$PROMPT"
 
 # Tee the stage output to a temp log: the streamed opencode events are the

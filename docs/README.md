@@ -73,6 +73,13 @@ The model comes from the `PIPELINE_MODEL` variable (e.g.
 `PIPELINE_MODEL_ENVVAR` (default `OPENROUTER_API_KEY`). The agent workspaces
 deliberately pin **no** model.
 
+Web search works the same way: the key comes from the
+`OPENCODE_WEBSEARCH_API_KEY` secret and is exported under the env var of the
+provider named by `WEBSEARCH_PROVIDER` (default `exa` → `EXA_API_KEY`), which
+must match `websearch.provider` in the workspace config — otherwise the
+agent's `websearch` tool raises a provider-chooser form that non-interactive
+`opencode run` cancels fatally.
+
 See [setup.md](setup.md) for the one-time manual setup and
 [operations.md](operations.md) for running and troubleshooting.
 
