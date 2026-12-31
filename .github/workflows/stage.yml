@@ -44,11 +44,13 @@ env:
   OPENCODE_VERSION: ${{ vars.OPENCODE_VERSION || '2.6.7' }}
   TIMEOUT_MIN: "330"
   # Resumable runs: resume-state.sh packs the target clone (.work) and the
-  # OpenCode session history into this dir on an interrupted run; the next run
-  # restores it (actions/cache first, the resume-<stage>-<target> artifact as
-  # fallback) and run-stage.sh continues the restored session. Same expression
-  # as the cache key / artifact name below — keep the three in sync.
-  RESUME_ROOT: .factory/resume/${{ inputs.stage }}-${{ replace(inputs.target, '/', '-') }}
+  # OpenCode session history into $RESUME_ROOT on an interrupted run; the next
+  # run restores it (actions/cache first, the resume-<stage>-<target> artifact as
+  # fallback) and run-stage.sh continues the restored session. RESUME_ROOT and
+  # TARGET_SLUG are exported by the "Validate inputs" step below: GitHub
+  # expressions have no replace(), so owner/repo -> owner-repo is computed in
+  # shell with target_slug() — the same helper the scripts derive these names
+  # from, which is what keeps cache key, folder and artifact name in sync.
 
 jobs:
   stage:
@@ -67,7 +69,17 @@ jobs:
             echo "::error::target must be 'owner/repo' (got '$TARGET')"
             exit 1
           fi
-          echo "stage=$STAGE target=$TARGET"
+          # GitHub expressions cannot rewrite strings, so the owner/repo ->
+          # owner-repo token used by the resume cache key / restore-keys prefix,
+          # the checkpoint folder and the artifact name is derived here with the
+          # scripts' own target_slug(). All three consumers below read these two
+          # exports; resume-state.sh rebuilds the artifact name from the same
+          # helper, so the names cannot drift apart.
+          source scripts/lib.sh
+          slug=$(target_slug "$TARGET")
+          echo "TARGET_SLUG=${slug}" >> "$GITHUB_ENV"
+          echo "RESUME_ROOT=.factory/resume/${STAGE}-${slug}" >> "$GITHUB_ENV"
+          echo "stage=$STAGE target=$TARGET slug=$slug"
       - uses: actions/setup-node@v4
         with:
           node-version: 26
@@ -150,9 +162,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ env.RESUME_ROOT }}
-          key: factory-resume-${{ inputs.stage }}-${{ replace(inputs.target, '/', '-') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: factory-resume-${{ inputs.stage }}-${{ env.TARGET_SLUG }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            factory-resume-${{ inputs.stage }}-${{ replace(inputs.target, '/', '-') }}-
+            factory-resume-${{ inputs.stage }}-${{ env.TARGET_SLUG }}-
           fail-on-cache-miss: false
       - name: Unpack resume state
         env:
@@ -212,13 +224,13 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ${{ env.RESUME_ROOT }}
-          key: factory-resume-${{ inputs.stage }}-${{ replace(inputs.target, '/', '-') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: factory-resume-${{ inputs.stage }}-${{ env.TARGET_SLUG }}-${{ github.run_id }}-${{ github.run_attempt }}
         continue-on-error: true
       - name: Upload resume state artifact
         if: ${{ always() && steps.checkpoint.outputs.saved == 'true' }}
         uses: actions/upload-artifact@v4
         with:
-          name: resume-${{ inputs.stage }}-${{ replace(inputs.target, '/', '-') }}
+          name: resume-${{ inputs.stage }}-${{ env.TARGET_SLUG }}
           path: ${{ env.RESUME_ROOT }}
           retention-days: 90
           if-no-files-found: warn
