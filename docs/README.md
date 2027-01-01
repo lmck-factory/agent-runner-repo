@@ -65,7 +65,14 @@ One job definition — `stage.yml` — serves both entry points (the
    advanced during the stage (a stage that ends on one of its own gates exits 0
    without pushing and is failed here with the agent's own stated reason in its
    log — except `requirements`, which only warns, since its input is the
-   operator's to supply).
+   operator's to supply);
+9. on success and on failure alike the job then **checkpoints the run** — the
+   target clone (uncommitted work included) and the OpenCode session go to
+   actions/cache and a `resume-<stage>-<target>` artifact — and when the run
+   failed or was cancelled it also pushes the clone's uncommitted work to the
+   target as `factory/<stage>-wip`, so a re-run continues instead of starting
+   over (details in
+   [operations.md](operations.md#resuming-an-interrupted-stage)).
 
 The model comes from the `PIPELINE_MODEL` variable (e.g.
 `openrouter/anthropic/claude-sonnet-4.5`) and its provider key from the

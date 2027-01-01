@@ -27,8 +27,9 @@
 #   purge     delete every cache + artifact checkpoint of this stage+target
 #   finish    end-of-run bookkeeping in one step: purge when the target's
 #             default branch advanced past the before-snapshot (the stage
-#             delivered), otherwise save. Writes `saved` to $GITHUB_OUTPUT for
-#             the cache/upload steps to gate on.
+#             delivered), otherwise save. Writes `saved` (cache/upload steps
+#             gate on it) and `delivered` (the WIP-push step skips a run that
+#             really delivered) to $GITHUB_OUTPUT.
 #
 # Env:
 #   STAGE               stage id (requirements|design|backend|web)
@@ -40,8 +41,9 @@
 #                       (restore's artifact fallback, purge, finish's delivery
 #                       check) — optional; without it those paths are skipped
 #   GITHUB_REPOSITORY   runner repo (owner/repo) — artifact lookup/purge
-#   GITHUB_OUTPUT       step output file — `saved=` / `restored=` are written
-#                       when set (always set in GitHub Actions)
+#   GITHUB_OUTPUT       step output file — `saved=` / `restored=` /
+#                       `delivered=` are written when set (always set in
+#                       GitHub Actions)
 set -euo pipefail
 # shellcheck source=lib.sh
 . "$(dirname "$0")/lib.sh"
@@ -61,7 +63,7 @@ export XDG_DATA_HOME="$RESUME_ROOT/xdg"
 OPENCODE_DATA="$XDG_DATA_HOME/opencode"
 
 # Regenerated build/test outputs inside the clone — never worth checkpointing.
-PRUNE_NAMES=(build .gradle target node_modules .next dist coverage playwright-report test-results .turbo)
+# (PRUNE_NAMES itself lives in lib.sh, shared with push-wip.sh.)
 
 out() { # append a key=value line to $GITHUB_OUTPUT when running in Actions
   if [ -n "${GITHUB_OUTPUT:-}" ]; then echo "$1" >> "$GITHUB_OUTPUT"; fi
@@ -87,15 +89,10 @@ write_meta() { # $1 = state (partial|delivered)
 }
 
 pack_work() { # $1 = AGENT_DIR; packs .work when present and non-empty
-  local agent_dir="$1" expr=() name first=1
+  local agent_dir="$1"
   [ -d "$agent_dir/.work" ] || return 1
   [ -n "$(ls -A "$agent_dir/.work" 2>/dev/null)" ] || return 1
-  for name in "${PRUNE_NAMES[@]}"; do
-    if [ "$first" = 1 ]; then expr+=(-name "$name"); first=0; else expr+=(-o -name "$name"); fi
-  done
-  # -prune stops descent into each match; the deletion itself is best-effort
-  find "$agent_dir/.work" -type d \( "${expr[@]}" \) -prune \
-    -exec rm -rf {} + 2>/dev/null || true
+  prune_work_dirs "$agent_dir/.work"
   tar -czf "$RESUME_ROOT/work.tgz" -C "$agent_dir" .work
 }
 
@@ -129,40 +126,71 @@ save() { # pack what exists; sets `saved` — false means "leave older checkpoin
   out "saved=$saved"
 }
 
-artifact_fallback() { # download the newest resume-<stage>-<target> artifact
-  require_env STAGE TARGET
-  [ -n "${GH_TOKEN:-}" ] && [ -n "${GITHUB_REPOSITORY:-}" ] || {
-    log "artifact fallback skipped: GH_TOKEN/GITHUB_REPOSITORY not set"; return 0; }
-  local name="resume-${STAGE}-$(target_slug "$TARGET")" id zipdir
-  id=$(gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=${name}&per_page=20" \
-    --jq '[.artifacts[] | select(.expired == false)][0].id // empty' 2>/dev/null) || id=""
-  if [ -z "$id" ]; then
-    log "artifact fallback: no unexpired artifact named $name"; return 0
-  fi
+# Download one artifact and unpack it into RESUME_ROOT. Succeeds only when it
+# actually carried a checkpoint tarball — an artifact holding nothing but the
+# delivered marker (meta.json + xdg/) is rejected, so a marker-only upload can
+# never shadow older artifacts that still hold real work.
+fetch_artifact() {
+  local id="$1" name="$2" zipdir f
   log "artifact fallback: downloading $name (artifact $id)"
   if ! gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${id}/zip" \
       > "$RESUME_ROOT/resume-artifact.zip" 2>/dev/null; then
-    log "artifact fallback: download failed"; rm -f "$RESUME_ROOT/resume-artifact.zip"; return 0
+    log "artifact fallback: download failed for artifact $id"
+    rm -f "$RESUME_ROOT/resume-artifact.zip"
+    return 1
   fi
   zipdir="$RESUME_ROOT/artifact"
   rm -rf "$zipdir"; mkdir -p "$zipdir"
   if command -v unzip >/dev/null 2>&1; then
-    unzip -o -q "$RESUME_ROOT/resume-artifact.zip" -d "$zipdir" || { log "artifact fallback: unzip failed"; rm -rf "$zipdir" "$RESUME_ROOT/resume-artifact.zip"; return 0; }
+    unzip -o -q "$RESUME_ROOT/resume-artifact.zip" -d "$zipdir" \
+      || { rm -rf "$zipdir" "$RESUME_ROOT/resume-artifact.zip"; return 1; }
   elif command -v python3 >/dev/null 2>&1; then
-    python3 -m zipfile -e "$RESUME_ROOT/resume-artifact.zip" "$zipdir" || { log "artifact fallback: extract failed"; rm -rf "$zipdir" "$RESUME_ROOT/resume-artifact.zip"; return 0; }
+    python3 -m zipfile -e "$RESUME_ROOT/resume-artifact.zip" "$zipdir" \
+      || { rm -rf "$zipdir" "$RESUME_ROOT/resume-artifact.zip"; return 1; }
   else
-    log "artifact fallback: no unzip/python3 to extract"; rm -rf "$zipdir" "$RESUME_ROOT/resume-artifact.zip"; return 0
+    log "artifact fallback: no unzip/python3 to extract"
+    rm -rf "$zipdir" "$RESUME_ROOT/resume-artifact.zip"
+    return 1
   fi
   rm -f "$RESUME_ROOT/resume-artifact.zip"
+  # Nothing worth resuming in it: leave RESUME_ROOT untouched (in particular
+  # do not let its delivered marker overwrite anything) and try an older one.
+  if [ ! -f "$zipdir/work.tgz" ] && [ ! -f "$zipdir/opencode-data.tgz" ]; then
+    log "artifact fallback: artifact $id holds no checkpoint tarball — trying an older artifact"
+    rm -rf "$zipdir"
+    return 1
+  fi
   # upload-artifact puts the directory's contents at the archive root; move
   # whatever it brought into RESUME_ROOT (it does not overwrite existing files,
   # so a cache hit that reached this point — it cannot — would win).
-  local f
   for f in "$zipdir"/*; do
     [ -e "$f" ] || continue
     [ -e "$RESUME_ROOT/$(basename "$f")" ] || mv "$f" "$RESUME_ROOT/"
   done
   rm -rf "$zipdir"
+  return 0
+}
+
+# Newest first: walk this stage+target's unexpired artifacts and stop at the
+# first one fetch_artifact accepts. A plain [0] would take the newest upload,
+# which is exactly the marker-only one a run that failed without delivering
+# leaves behind.
+artifact_fallback() {
+  require_env STAGE TARGET
+  [ -n "${GH_TOKEN:-}" ] && [ -n "${GITHUB_REPOSITORY:-}" ] || {
+    log "artifact fallback skipped: GH_TOKEN/GITHUB_REPOSITORY not set"; return 0; }
+  local name ids id
+  name="resume-${STAGE}-$(target_slug "$TARGET")"
+  ids=$(gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=${name}&per_page=20" \
+    --jq '[.artifacts[] | select(.expired == false) | .id] | .[]' 2>/dev/null) || ids=""
+  if [ -z "$ids" ]; then
+    log "artifact fallback: no unexpired artifact named $name"; return 0
+  fi
+  while read -r id; do
+    [ -n "$id" ] || continue
+    if fetch_artifact "$id" "$name"; then return 0; fi
+  done <<< "$ids"
+  log "artifact fallback: none of ${name}'s artifacts holds a checkpoint — starting clean"
 }
 
 restore() { # unpack a checkpoint; always exits 0 — a fresh start is valid
@@ -231,18 +259,24 @@ finish() { # end-of-run bookkeeping — the one step stage.yml calls with if: al
   # quietly instead of erroring over an unset AGENT_DIR.
   if [ -z "${AGENT_DIR:-}" ] || [ ! -d "${AGENT_DIR:-}" ]; then
     log "finish: no agent workspace yet — nothing checkpointed"
-    out "saved=false"; return 0
+    out "saved=false"; out "delivered=false"; return 0
   fi
   if ! [[ "$TARGET" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
     log "finish: invalid target '$TARGET' — nothing checkpointed"
-    out "saved=false"; return 0
+    out "saved=false"; out "delivered=false"; return 0
   fi
+  # Delivered ⇔ the default branch moved PAST the before-snapshot. Anything
+  # else — head unchanged, head unreadable, no token, API error — is "not
+  # delivered" and takes the save path below. The direction matters: wrongly
+  # saving a delivered run is harmless (the next run resets a clean clone),
+  # while wrongly discarding a failed run's work is exactly how uncommitted
+  # code used to be lost.
   local delivered=false br sha
   if [ -n "${BEFORE_SHA:-}" ] && [ -n "${GH_TOKEN:-}" ]; then
     br=$(gh api "repos/${TARGET}" --jq .default_branch 2>/dev/null) || br=""
     if [ -n "$br" ]; then
       sha=$(gh api "repos/${TARGET}/commits/${br}" --jq .sha 2>/dev/null) || sha=""
-      if [ -n "$sha" ] && [ "$sha" = "$BEFORE_SHA" ]; then delivered=true; fi
+      if [ -n "$sha" ] && [ "$sha" != "$BEFORE_SHA" ]; then delivered=true; fi
     fi
   fi
   if [ "$delivered" = true ]; then
@@ -252,10 +286,18 @@ finish() { # end-of-run bookkeeping — the one step stage.yml calls with if: al
     # restore treats it as "nothing to resume".
     purge || true
     rm -f "$RESUME_ROOT/work.tgz" "$RESUME_ROOT/opencode-data.tgz"
+    # The live OpenCode data dir sits under RESUME_ROOT too; without this it
+    # rode along in every delivered-run cache/artifact for no reason.
+    if command -v opencode >/dev/null 2>&1; then
+      opencode service stop >/dev/null 2>&1 || true
+    fi
+    rm -rf "$RESUME_ROOT/xdg"
     write_meta delivered || true
     log "stage delivered — checkpoints purged, delivered marker written"
     out "saved=true"
+    out "delivered=true"
   else
+    out "delivered=false"
     save
   fi
 }

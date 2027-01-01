@@ -54,6 +54,26 @@ command_for_stage() {
   esac
 }
 
+# Regenerated build/test outputs inside a target clone — never worth
+# checkpointing into a resume tarball nor pushing to a WIP branch. One list,
+# shared by resume-state.sh (pack_work) and push-wip.sh, so the clone packed
+# into the artifact and the clone pushed to the target stay identical.
+PRUNE_NAMES=(build .gradle target node_modules .next dist coverage playwright-report test-results .turbo)
+
+# prune_work_dirs <root> — drop the directories above from a clone, best
+# effort: they are always rebuildable and would otherwise dominate the
+# checkpoint size (and the WIP commit).
+prune_work_dirs() {
+  local root="$1" expr=() name first=1
+  [ -d "$root" ] || return 0
+  for name in "${PRUNE_NAMES[@]}"; do
+    if [ "$first" = 1 ]; then expr+=(-name "$name"); first=0; else expr+=(-o -name "$name"); fi
+  done
+  # -prune stops descent into each match; the deletion itself is best-effort.
+  find "$root" -type d \( "${expr[@]}" \) -prune \
+    -exec rm -rf {} + 2>/dev/null || true
+}
+
 # Make every git clone inside the runner (agent workspaces, target repos the
 # agents clone themselves from within OpenCode) authenticate with the PAT.
 configure_git_auth() {

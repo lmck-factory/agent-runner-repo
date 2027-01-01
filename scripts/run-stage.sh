@@ -124,13 +124,16 @@ STAGE_LOG="$(mktemp "${TMPDIR:-/tmp}/factory-${STAGE}.XXXXXX")"
 ATTEMPT_LOG=""
 STALL_FLAG=""
 
-# Model-credit exhaustion: the provider cut the run off for lack of balance.
-# Those are recoverable (top-up, daily reset) — they get a distinct diagnosis
-# and an in-job retry instead of a plain failure. Rate limits are deliberately
-# NOT matched: they self-heal in seconds and are not a credit problem.
+# Model-credit exhaustion: the provider (or OpenCode itself) cut the run off
+# for lack of balance or quota — including OpenCode's own `provider.free-limit`
+# («Free usage limit reached. Connect a provider or subscribe to OpenCode Go»),
+# which is a quota event like any other. Those are recoverable (top-up, daily
+# reset, provider switch) — they get a distinct diagnosis and an in-job retry
+# instead of a plain failure. Rate limits are deliberately NOT matched: they
+# self-heal in seconds and are not a credit problem.
 credit_exhausted() {
   grep -Eiq \
-    'insufficient[_ ](credits?|quota|balance)|credit(s)?[[:space:]]+(balance|exhausted|too low|run[[:space:]]+out)|out of[[:space:]]+credits|no[[:space:]]+credits|exceeded your current quota|payment required|insufficient_quota|status[^0-9]*402|error[^0-9]*402|http[^0-9]*402|402[[:space:]]+Payment' \
+    'insufficient[_ ](credits?|quota|balance)|credit(s)?[[:space:]]+(balance|exhausted|too low|run[[:space:]]+out)|out of[[:space:]]+credits|no[[:space:]]+credits|exceeded your current quota|payment required|insufficient_quota|status[^0-9]*402|error[^0-9]*402|http[^0-9]*402|402[[:space:]]+Payment|free[-_ ](usage )?limit reached|provider\.free-limit|subscribe to opencode go' \
     "$1"
 }
 
@@ -236,7 +239,7 @@ done
 log "stage=$STAGE exit=$rc attempts=$attempt"
 
 if credit_exhausted "$ATTEMPT_LOG"; then
-  echo "::error::stage $STAGE ran out of model credit after $attempt attempt(s) — resume state is checkpointed; re-run this stage to continue where it left off" >&2
+  echo "::error::stage $STAGE ran out of model credit (or hit the free-usage limit) after $attempt attempt(s) — resume state is checkpointed; re-run this stage to continue where it left off" >&2
   exit 75
 fi
 exit "$rc"

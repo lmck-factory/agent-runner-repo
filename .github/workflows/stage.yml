@@ -204,7 +204,8 @@ jobs:
       #   * stage interrupted (credit exhaustion, timeout, stall, cancel, gate)
       #     -> pack the target clone (.work, dirty and untracked work included)
       #     and the OpenCode session history into $RESUME_ROOT; `saved=true`
-      #     gates the cache save and artifact upload below.
+      #     gates the cache save and artifact upload below, `delivered=true`
+      #     tells the WIP-push step to stay out of a run that really shipped.
       # Both outcomes are best-effort from the job's point of view: a failure
       # here must not re-red a delivered stage, and on an already-failed stage
       # it only adds a visible note.
@@ -234,4 +235,19 @@ jobs:
           path: ${{ env.RESUME_ROOT }}
           retention-days: 90
           if-no-files-found: warn
+        continue-on-error: true
+      # Independent third layer of the same safety net: put the clone's
+      # uncommitted work on the TARGET itself, as the stage's WIP checkpoint
+      # branch (factory/<stage>-wip — the exact name the agents' Phase 1 rules
+      # continue). Unlike the cache/artifact it survives the runner, so the
+      # work is still there even when those are evicted or this job dies before
+      # the bookkeeping steps above. Failure or cancellation only — never after
+      # a real delivery — last, so a slow push can never delay the checkpoint,
+      # and best effort: a push problem must never re-red an already-failed run.
+      - name: Push WIP checkpoint to target
+        if: ${{ always() && (failure() || cancelled()) && steps.checkpoint.outputs.saved == 'true' && steps.checkpoint.outputs.delivered != 'true' }}
+        env:
+          FACTORY_PUSH_TOKEN: ${{ secrets.FACTORY_PUSH_TOKEN }}
+          AGENT_DIR: ${{ steps.agents.outputs.dir }}
+        run: bash scripts/push-wip.sh
         continue-on-error: true

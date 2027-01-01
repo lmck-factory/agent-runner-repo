@@ -88,7 +88,8 @@ layers cooperate so the next run of the same stage **continues instead of
 starting over**:
 
 1. **In-job credit retry** — `run-stage.sh` recognises provider credit/quota
-   errors in the stage log and, instead of failing outright, backs off
+   errors in the stage log — including OpenCode's own `provider.free-limit`
+   («Free usage limit reached…») — and, instead of failing outright, backs off
    (`CREDIT_BACKOFF_MIN`, doubling; `CREDIT_RETRY_MAX` retries, default 2)
    within the remaining time budget and re-invokes `opencode run` with the same
    session and clone. When the budget or the retry cap runs out it exits with
@@ -119,6 +120,16 @@ starting over**:
    honest — and Phase 1 of the next run resumes from it when present. A
    successful delivery deletes it.
 
+   When a run fails or is cancelled (never after a real delivery), the job
+   adds one more push of its own
+   (`scripts/push-wip.sh`, *Push WIP checkpoint to target*): the clone's
+   uncommitted work — committed as `wip: uncommitted <stage> checkpoint from
+   failed run <run_id>` — goes to the same `factory/<stage>-wip`, so the work
+   survives on the target even if every cache and artifact is evicted. It runs
+   after the checkpoint upload (a slow push can never delay it), never
+   force-pushes (a diverged branch falls back to
+   `factory/<stage>-wip-run<run_id>`), and never re-reds an already-failed run.
+
 After a **successful** delivery the checkpoint step purges every cache and
 artifact of that stage+target (and writes a `state=delivered` marker), so later
 runs start clean instead of resuming already-delivered work.
@@ -136,7 +147,8 @@ git -C .work/<clone> push origin --delete factory/<stage>-wip   # from a clone, 
 
 `FACTORY_PUSH_TOKEN` is used for the artifact/cache bookkeeping and the
 delivery check: a classic PAT with `repo` scope covers it; a fine-grained PAT
-needs **Actions: read** (restore/purge) — the same secret the stage already
+needs **Actions: read** (restore/purge) and **Contents: write**
+(`push-wip.sh`'s failure-time WIP push) — the same secret the stage already
 uses for `gh api`.
 
 ## Troubleshooting
@@ -148,7 +160,7 @@ uses for `gh api`.
 | `No requirements found …` / `No solution design found …` in a stage | The upstream stage did not push its deliverables to the target's default branch. The job's preflight catches this first and fails in seconds with «run the … stage first»; if the preflight passed but the agent still reports it, the folder exists but is empty/stale — check the target repo, fix it and re-run that stage. |
 | `stage <X> delivered no commits` (assert step) | The agent exited 0 without pushing — most likely it ended on one of its own gates (no design / no requirements / missing concept material); the agent's stated reason is in the stage log. Fix the input and re-run. |
 | `stage <X> stalled — no output for 40m` (exit 137) | A subagent or provider stream hung. The run's state is checkpointed (clone + session + the stage's `factory/<stage>-wip` branch), so a re-run resumes from where it stopped. Repeated stalls point at the OpenCode version pin — see *Stage timeouts*. |
-| Exit **75** on the Run stage step, «ran out of model credit» | The provider cut the run off for lack of credit/ quota. `run-stage.sh` already retried in-job with backoff; the state is checkpointed — top the credit up and re-run the same stage (or the whole pipeline) to continue. See *Resuming an interrupted stage*. |
+| Exit **75** on the Run stage step, «ran out of model credit (or hit the free-usage limit)» | The provider cut the run off for lack of credit/ quota — or OpenCode's own `provider.free-limit` tripped («Free usage limit reached»). `run-stage.sh` already retried in-job with backoff; the state is checkpointed — top the credit up (or connect a provider / subscribe) and re-run the same stage (or the whole pipeline) to continue. See *Resuming an interrupted stage*. |
 | `Cancelled a request for input this run cannot answer: Web Search` followed by `stage <X> exit=1` | The agent called `websearch` with no provider pre-selected: OpenCode raised an interactive provider-chooser form, which non-interactive `opencode run` cancels fatally. Fix: add the `OPENCODE_WEBSEARCH_API_KEY` secret (run-stage.sh fails fast without it) and check `websearch.provider` in the stage workspace's `.opencode/opencode.json` matches `WEBSEARCH_PROVIDER` (see *setup.md*). |
 | Push rejected on the target | The agent handles `pull --rebase` + retry itself; repeated failures usually mean branch protection — allow the `FACTORY_PUSH_TOKEN` identity or run the target on a writable branch policy. |
 
