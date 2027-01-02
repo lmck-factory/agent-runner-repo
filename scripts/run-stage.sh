@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Run one factory stage with OpenCode: timeout-guarded, stall-guarded, and
-# resumable across attempts and across workflow runs.
+# resumable across attempts within this job. Cross-run continuity is the
+# agent's own: it commits to the target's factory/<stage>-wip branch and the
+# next run's Phase 1 continues that branch.
 #
 # Env:
 #   STAGE            stage id (requirements|design|backend|web)
@@ -27,20 +29,13 @@
 #                    this many minutes (default 40) — a hung subagent or
 #                    provider stream would otherwise burn the whole budget
 #                    silently
-#   RESUME_ROOT      checkpoint dir shared with resume-state.sh (default
-#                    .factory/resume/<stage>-<target-slug>). The OpenCode data
-#                    directory lives under it ($RESUME_ROOT/xdg/opencode), so a
-#                    checkpoint restored by resume-state.sh restore puts the
-#                    previous run's session history exactly where this script
-#                    looks for it: when present, the run continues that session
-#                    with `opencode run --continue` instead of starting cold.
 #   CREDIT_RETRY_MAX in-job retries after model-credit exhaustion (default 2)
 #   CREDIT_BACKOFF_MIN  first backoff in minutes, doubled per retry (default 10)
 #
 # Exit codes: 0 delivered-or-finished, 124 internal timeout, 137 stall,
-#   75 (EX_TEMPFAIL) model credit exhausted after all retries — resume state is
-#   checkpointed by the workflow either way, so a re-run continues this run's
-#   work instead of starting over.
+#   75 (EX_TEMPFAIL) model credit exhausted after all retries. Run state is
+#   tracked solely by the agent on the target's factory/<stage>-wip branch, so
+#   a re-run of this stage continues that branch instead of starting over.
 set -euo pipefail
 # shellcheck source=lib.sh
 . "$(dirname "$0")/lib.sh"
@@ -59,14 +54,6 @@ case "$STALL_MIN" in
     echo "::error::STALL_MIN must be a whole number of minutes (got '$STALL_MIN')" >&2
     exit 2 ;;
 esac
-
-# Checkpoint layout — must match resume-state.sh exactly: the session this run
-# uses is the session the previous run checkpointed.
-RESUME_ROOT="${RESUME_ROOT:-.factory/resume/${STAGE}-$(target_slug "$TARGET")}"
-mkdir -p "$RESUME_ROOT"
-RESUME_ROOT="$(cd "$RESUME_ROOT" && pwd)"
-export XDG_DATA_HOME="$RESUME_ROOT/xdg"
-OPENCODE_DATA="$XDG_DATA_HOME/opencode"
 
 # Build the stage prompt with explicit named flags — the workspace commands
 # parse these, so folders can never land in the wrong positional slot (the
@@ -101,21 +88,14 @@ export "${WEBSEARCH_ENVVAR}=${WEBSEARCH_KEY}"
 cd "$AGENT_DIR"
 PROMPT="$(prompt_for_stage "$STAGE")"
 
-# Resume: a restored checkpoint means the previous run's session history is in
-# the (isolated) OpenCode data directory. Continue that session so the agent
-# picks up with the analysis it already paid for; a fresh run starts cold.
-RESUME_SESSION=0
-[ -f "$OPENCODE_DATA/opencode.db" ] && RESUME_SESSION=1
+# Resume: nothing is restored across runs — run state lives solely on the
+# target's factory/<stage>-wip branch, which the agent's Phase 1 rules continue.
+# Only an in-job credit retry continues the session of the attempt above it.
 RUN_PROMPT="$PROMPT"
 CONTINUE_ARGS=()
-if [ "$RESUME_SESSION" = 1 ]; then
-  CONTINUE_ARGS+=(--continue)
-  RUN_PROMPT="${PROMPT} — NOTE: this is a resumed run — a previous attempt was interrupted before delivery, and its session history and clone state are present. Continue the in-flight run from where it left off (Phase 1 will find the dirty clone and/or this stage's WIP branch); do not start over."
-fi
 
 log "running stage=$STAGE agent_dir=$AGENT_DIR model=$MODEL websearch=$WEBSEARCH_PROVIDER"
 log "prompt=$PROMPT"
-log "resume: session_history=$RESUME_SESSION resume_root=$RESUME_ROOT"
 
 STAGE_LOG="$(mktemp "${TMPDIR:-/tmp}/factory-${STAGE}.XXXXXX")"
 
@@ -218,8 +198,8 @@ while :; do
 
   # Credit exhaustion: back off and continue this same job (the clone and the
   # session survive inside the job for free). When the budget or the retry cap
-  # is reached, exit 75 — the workflow checkpoints the state, and a re-run of
-  # this stage resumes instead of starting over.
+  # is reached, exit 75 — the agent's WIP branch carries its committed work, so
+  # a re-run of this stage continues from it instead of starting over.
   if credit_exhausted "$ATTEMPT_LOG" && [ $(( attempt - 1 )) -lt "$CREDIT_RETRY_MAX" ]; then
     backoff_min=$(( CREDIT_BACKOFF_MIN * (1 << (attempt - 1)) ))
     if [ $(( (TIMEOUT_MIN * 60 - SECONDS) / 60 )) -le $(( backoff_min + 20 )) ]; then
@@ -239,7 +219,7 @@ done
 log "stage=$STAGE exit=$rc attempts=$attempt"
 
 if credit_exhausted "$ATTEMPT_LOG"; then
-  echo "::error::stage $STAGE ran out of model credit (or hit the free-usage limit) after $attempt attempt(s) — resume state is checkpointed; re-run this stage to continue where it left off" >&2
+  echo "::error::stage $STAGE ran out of model credit (or hit the free-usage limit) after $attempt attempt(s) — committed work is on ${TARGET}'s factory/${STAGE}-wip branch; re-run this stage to continue from it" >&2
   exit 75
 fi
 exit "$rc"

@@ -43,14 +43,13 @@ env:
   # a full pipeline run on the new version succeeds.
   OPENCODE_VERSION: ${{ vars.OPENCODE_VERSION || '2.6.7' }}
   TIMEOUT_MIN: "330"
-  # Resumable runs: resume-state.sh packs the target clone (.work) and the
-  # OpenCode session history into $RESUME_ROOT on an interrupted run; the next
-  # run restores it (actions/cache first, the resume-<stage>-<target> artifact as
-  # fallback) and run-stage.sh continues the restored session. RESUME_ROOT and
-  # TARGET_SLUG are exported by the "Validate inputs" step below: GitHub
-  # expressions have no replace(), so owner/repo -> owner-repo is computed in
-  # shell with target_slug() — the same helper the scripts derive these names
-  # from, which is what keeps cache key, folder and artifact name in sync.
+  # Run state is tracked solely by each agent on the target: every stage works
+  # on its own WIP branch (factory/<stage>-wip), commits to it as it produces
+  # artifacts, continues it in Phase 1 of the next run (pulling the default
+  # branch into it), and rebases + fast-forward-merges it into the default
+  # branch only once its critic is satisfied — then deletes the remote WIP
+  # branch. The runner keeps no checkpoint of its own: no cache, no artifact,
+  # no session resume.
 
 jobs:
   stage:
@@ -69,17 +68,7 @@ jobs:
             echo "::error::target must be 'owner/repo' (got '$TARGET')"
             exit 1
           fi
-          # GitHub expressions cannot rewrite strings, so the owner/repo ->
-          # owner-repo token used by the resume cache key / restore-keys prefix,
-          # the checkpoint folder and the artifact name is derived here with the
-          # scripts' own target_slug(). All three consumers below read these two
-          # exports; resume-state.sh rebuilds the artifact name from the same
-          # helper, so the names cannot drift apart.
-          source scripts/lib.sh
-          slug=$(target_slug "$TARGET")
-          echo "TARGET_SLUG=${slug}" >> "$GITHUB_ENV"
-          echo "RESUME_ROOT=.factory/resume/${STAGE}-${slug}" >> "$GITHUB_ENV"
-          echo "stage=$STAGE target=$TARGET slug=$slug"
+          echo "stage=$STAGE target=$TARGET"
       - uses: actions/setup-node@v4
         with:
           node-version: 26
@@ -150,27 +139,10 @@ jobs:
           sha=$(gh api "repos/${TARGET}/commits/${br}" --jq .sha)
           echo "before: ${br} @ ${sha}"
           echo "sha=${sha}" >> "$GITHUB_OUTPUT"
-      # Restore the previous run's checkpoint (target clone + OpenCode session
-      # history) when one exists, so an interrupted stage resumes instead of
-      # starting over. actions/cache/restore brings back the newest matching
-      # checkpoint (restore-keys prefix); when it left nothing behind,
-      # resume-state.sh falls back to the resume-<stage>-<target> artifact of
-      # an earlier failed run. The agent's Phase 1 rules then continue the
-      # dirty clone / WIP branch it finds, and run-stage.sh continues the
-      # restored session with `opencode run --continue`.
-      - name: Restore resume state
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ env.RESUME_ROOT }}
-          key: factory-resume-${{ inputs.stage }}-${{ env.TARGET_SLUG }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            factory-resume-${{ inputs.stage }}-${{ env.TARGET_SLUG }}-
-          fail-on-cache-miss: false
-      - name: Unpack resume state
-        env:
-          GH_TOKEN: ${{ secrets.FACTORY_PUSH_TOKEN }}
-          AGENT_DIR: ${{ steps.agents.outputs.dir }}
-        run: bash scripts/resume-state.sh restore
+      # The agent owns run state: Phase 1 of the run continues the stage's WIP
+      # branch (factory/<stage>-wip) when the remote has one, pulling the
+      # default branch into it first — nothing is restored from runner caches,
+      # artifacts or session history.
       - name: Run stage
         env:
           AGENT_DIR: ${{ steps.agents.outputs.dir }}
@@ -197,57 +169,9 @@ jobs:
               exit 1
             fi
           fi
-      # End-of-run bookkeeping, on success and on failure alike:
-      #   * stage delivered (default branch advanced)  -> purge the checkpoints
-      #     of this stage+target and leave a delivered marker, so the next run
-      #     starts clean instead of resuming already-delivered work;
-      #   * stage interrupted (credit exhaustion, timeout, stall, cancel, gate)
-      #     -> pack the target clone (.work, dirty and untracked work included)
-      #     and the OpenCode session history into $RESUME_ROOT; `saved=true`
-      #     gates the cache save and artifact upload below, `delivered=true`
-      #     tells the WIP-push step to stay out of a run that really shipped.
-      # Both outcomes are best-effort from the job's point of view: a failure
-      # here must not re-red a delivered stage, and on an already-failed stage
-      # it only adds a visible note.
-      - name: Checkpoint run state
-        if: always()
-        id: checkpoint
-        env:
-          GH_TOKEN: ${{ secrets.FACTORY_PUSH_TOKEN }}
-          BEFORE_SHA: ${{ steps.before.outputs.sha }}
-          AGENT_DIR: ${{ steps.agents.outputs.dir }}
-        run: bash scripts/resume-state.sh finish
-      # The cache is the fast path (automatic restore-keys match next run);
-      # the artifact is the eviction-proof fallback (GitHub evicts caches after
-      # 7 days idle / the repo's 10 GB cache quota — artifacts live 90 days).
-      - name: Cache resume state
-        if: ${{ always() && steps.checkpoint.outputs.saved == 'true' }}
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ env.RESUME_ROOT }}
-          key: factory-resume-${{ inputs.stage }}-${{ env.TARGET_SLUG }}-${{ github.run_id }}-${{ github.run_attempt }}
-        continue-on-error: true
-      - name: Upload resume state artifact
-        if: ${{ always() && steps.checkpoint.outputs.saved == 'true' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: resume-${{ inputs.stage }}-${{ env.TARGET_SLUG }}
-          path: ${{ env.RESUME_ROOT }}
-          retention-days: 90
-          if-no-files-found: warn
-        continue-on-error: true
-      # Independent third layer of the same safety net: put the clone's
-      # uncommitted work on the TARGET itself, as the stage's WIP checkpoint
-      # branch (factory/<stage>-wip — the exact name the agents' Phase 1 rules
-      # continue). Unlike the cache/artifact it survives the runner, so the
-      # work is still there even when those are evicted or this job dies before
-      # the bookkeeping steps above. Failure or cancellation only — never after
-      # a real delivery — last, so a slow push can never delay the checkpoint,
-      # and best effort: a push problem must never re-red an already-failed run.
-      - name: Push WIP checkpoint to target
-        if: ${{ always() && (failure() || cancelled()) && steps.checkpoint.outputs.saved == 'true' && steps.checkpoint.outputs.delivered != 'true' }}
-        env:
-          FACTORY_PUSH_TOKEN: ${{ secrets.FACTORY_PUSH_TOKEN }}
-          AGENT_DIR: ${{ steps.agents.outputs.dir }}
-        run: bash scripts/push-wip.sh
-        continue-on-error: true
+      # A run that did not deliver (credit exhaustion, timeout, stall, cancel,
+      # an agent gate) leaves its work on the target as the stage's WIP branch —
+      # the agent commits there as it produces artifacts, so the next run's
+      # Phase 1 continues factory/<stage>-wip from where this one stopped. The
+      # job itself keeps no checkpoint: nothing is saved, restored or pushed by
+      # the runner.

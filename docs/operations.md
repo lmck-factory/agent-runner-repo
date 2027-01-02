@@ -83,9 +83,9 @@ Bump the pin only after a full pipeline run on the new version succeeds.
 ## Resuming an interrupted stage
 
 A stage run can die before delivery — model credit exhaustion, the internal
-timeout, a stall, a cancellation. None of that work is lost anymore; three
-layers cooperate so the next run of the same stage **continues instead of
-starting over**:
+timeout, a stall, a cancellation. Run state is tracked **solely by the agent**
+on the target repository; the runner keeps no checkpoint of its own (no cache,
+no artifact, no session resume). Two things carry the work across runs:
 
 1. **In-job credit retry** — `run-stage.sh` recognises provider credit/quota
    errors in the stage log — including OpenCode's own `provider.free-limit`
@@ -93,63 +93,39 @@ starting over**:
    (`CREDIT_BACKOFF_MIN`, doubling; `CREDIT_RETRY_MAX` retries, default 2)
    within the remaining time budget and re-invokes `opencode run` with the same
    session and clone. When the budget or the retry cap runs out it exits with
-   code **75** (`EX_TEMPFAIL`) and the job checkpoints below.
-2. **Runner checkpoint (cache + artifact)** — a `Checkpoint run state` step
-   runs `if: always()` after every stage run. When the target's default branch
-   did **not** advance, `scripts/resume-state.sh finish` packs
-   - the target clone `$AGENT_DIR/.work` (dirty *and* untracked files — build
-     outputs such as `build/`, `node_modules/`, `.gradle/` are pruned), and
-   - the OpenCode data directory (`$RESUME_ROOT/xdg/opencode` — session
-     history, snapshots; `log/`, `tool-output/`, `shell/`, `repos/` pruned),
+   code **75** (`EX_TEMPFAIL`); whatever the run committed to the WIP branch so
+   far is already on the target.
+2. **WIP branch on the target** — the one cross-run layer, owned entirely by
+   the agent. Each stage has its own branch — **`factory/<stage>-wip`**
+   (`requirements`/`design`/`backend`/`web`) — and the agent:
+   - **starts every run on it**: Phase 1 fetches, checks whether the branch
+     exists on the remote, merges the latest default branch into it when it
+     does (or creates it from the default branch when it does not) and
+     continues from there;
+   - **commits frequently into it** as it produces artifacts (documents, code
+     slices, README/status edits), pushing fast-forward — never force — so an
+     interruption loses only the work done since the last commit;
+   - **has its critic verify it**: everything is committed and pushed before
+     each critic invocation, so the critic judges the branch's committed state;
+   - **delivers from it**: only once the critic is satisfied does the agent
+     rebase the WIP branch onto the default branch, fast-forward-merge it into
+     the default branch, push, and delete the remote WIP branch.
 
-   into `$RESUME_ROOT` (`.factory/resume/<stage>-<target-slug>/`) and stores it
-   both in **actions/cache** (key
-   `factory-resume-<stage>-<slug>-<run_id>-<attempt>`, restored via the
-   `factory-resume-<stage>-<slug>-` restore-keys prefix) and as the workflow
-   artifact **`resume-<stage>-<target>`** (90-day retention — the fallback for
-   cache eviction: GitHub drops caches after 7 unused days or when the repo's
-   10 GB cache quota is hit). On the next run the state is restored before the
-   agent starts, `run-stage.sh` sees the restored session and re-invokes
-   `opencode run --continue` with a "this is a resumed run" note, and the
-   agent's Phase 1 rules continue the dirty clone it finds.
-3. **WIP branch on the target** — independent of any runner state, each agent
-   pushes checkpoint commits to **`factory/<stage>-wip`**
-   (`requirements`/`design`/`backend`/`web`) at its phase boundaries (before
-   the critic loop; the implementation stages also after their tests). The
-   branch never touches the default branch — `assert stage delivered` stays
-   honest — and Phase 1 of the next run resumes from it when present. A
-   successful delivery deletes it.
+   The branch never touches the default branch before that point, so
+   `assert stage delivered` stays honest, and the branch survives on the
+   target even when the runner job is gone.
 
-   When a run fails or is cancelled (never after a real delivery), the job
-   adds one more push of its own
-   (`scripts/push-wip.sh`, *Push WIP checkpoint to target*): the clone's
-   uncommitted work — committed as `wip: uncommitted <stage> checkpoint from
-   failed run <run_id>` — goes to the same `factory/<stage>-wip`, so the work
-   survives on the target even if every cache and artifact is evicted. It runs
-   after the checkpoint upload (a slow push can never delay it), never
-   force-pushes (a diverged branch falls back to
-   `factory/<stage>-wip-run<run_id>`), and never re-reds an already-failed run.
-
-After a **successful** delivery the checkpoint step purges every cache and
-artifact of that stage+target (and writes a `state=delivered` marker), so later
-runs start clean instead of resuming already-delivered work.
-
-**Forcing a clean start** for one stage+target — delete the remote checkpoints
-and the WIP branch:
+**Forcing a clean start** for one stage+target — delete the WIP branch; the
+next run recreates it from the default branch:
 
 ```sh
-gh api -X DELETE "repos/<runner-repo>/actions/caches?key=factory-resume-<stage>-<slug>-"
-gh api "repos/<runner-repo>/actions/artifacts?name=resume-<stage>-<slug>" \
-  --jq '.artifacts[].id' | while read id; do
-    gh api -X DELETE "repos/<runner-repo>/actions/artifacts/$id"; done
 git -C .work/<clone> push origin --delete factory/<stage>-wip   # from a clone, if it exists
 ```
 
-`FACTORY_PUSH_TOKEN` is used for the artifact/cache bookkeeping and the
-delivery check: a classic PAT with `repo` scope covers it; a fine-grained PAT
-needs **Actions: read** (restore/purge) and **Contents: write**
-(`push-wip.sh`'s failure-time WIP push) — the same secret the stage already
-uses for `gh api`.
+`FACTORY_PUSH_TOKEN` is used for the delivery check (`gh api`) and by the
+agents for their target clones and pushes: a classic PAT with `repo` scope
+covers it; a fine-grained PAT needs **Contents: write** — the same secret the
+stage already uses for `gh api`.
 
 ## Troubleshooting
 
@@ -159,10 +135,10 @@ uses for `gh api`.
 | Agent asks a question and stops | The agent only ever asks for the repo URL — if the prompt reached it malformed, check the stage log. |
 | `No requirements found …` / `No solution design found …` in a stage | The upstream stage did not push its deliverables to the target's default branch. The job's preflight catches this first and fails in seconds with «run the … stage first»; if the preflight passed but the agent still reports it, the folder exists but is empty/stale — check the target repo, fix it and re-run that stage. |
 | `stage <X> delivered no commits` (assert step) | The agent exited 0 without pushing — most likely it ended on one of its own gates (no design / no requirements / missing concept material); the agent's stated reason is in the stage log. Fix the input and re-run. |
-| `stage <X> stalled — no output for 40m` (exit 137) | A subagent or provider stream hung. The run's state is checkpointed (clone + session + the stage's `factory/<stage>-wip` branch), so a re-run resumes from where it stopped. Repeated stalls point at the OpenCode version pin — see *Stage timeouts*. |
-| Exit **75** on the Run stage step, «ran out of model credit (or hit the free-usage limit)» | The provider cut the run off for lack of credit/ quota — or OpenCode's own `provider.free-limit` tripped («Free usage limit reached»). `run-stage.sh` already retried in-job with backoff; the state is checkpointed — top the credit up (or connect a provider / subscribe) and re-run the same stage (or the whole pipeline) to continue. See *Resuming an interrupted stage*. |
+| `stage <X> stalled — no output for 40m` (exit 137) | A subagent or provider stream hung. Whatever the run committed is on the stage's `factory/<stage>-wip` branch, so a re-run continues from it (work since the last commit is lost — the agent commits frequently for exactly this reason). Repeated stalls point at the OpenCode version pin — see *Stage timeouts*. |
+| Exit **75** on the Run stage step, «ran out of model credit (or hit the free-usage limit)» | The provider cut the run off for lack of credit/ quota — or OpenCode's own `provider.free-limit` tripped («Free usage limit reached»). `run-stage.sh` already retried in-job with backoff; the committed work is on the stage's `factory/<stage>-wip` branch — top the credit up (or connect a provider / subscribe) and re-run the same stage (or the whole pipeline) to continue. See *Resuming an interrupted stage*. |
 | `Cancelled a request for input this run cannot answer: Web Search` followed by `stage <X> exit=1` | The agent called `websearch` with no provider pre-selected: OpenCode raised an interactive provider-chooser form, which non-interactive `opencode run` cancels fatally. Fix: add the `OPENCODE_WEBSEARCH_API_KEY` secret (run-stage.sh fails fast without it) and check `websearch.provider` in the stage workspace's `.opencode/opencode.json` matches `WEBSEARCH_PROVIDER` (see *setup.md*). |
-| Push rejected on the target | The agent handles `pull --rebase` + retry itself; repeated failures usually mean branch protection — allow the `FACTORY_PUSH_TOKEN` identity or run the target on a writable branch policy. |
+| Push rejected on the target | The agent handles the retry itself — `fetch --all`, then merge or reset its own WIP branch with a stated decision, then push again (never force-push); repeated failures usually mean branch protection — allow the `FACTORY_PUSH_TOKEN` identity or run the target on a writable branch policy. |
 
 ## Costs & capacity notes
 

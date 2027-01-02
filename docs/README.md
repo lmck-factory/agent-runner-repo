@@ -58,20 +58,23 @@ One job definition — `stage.yml` — serves both entry points (the
 5. snapshots the target's default-branch head;
 6. runs `opencode run --agent <agent> -m "$PIPELINE_MODEL" "/<command> <target-url> …"`
    under an internal timeout (330 min; job limit 355 min);
-7. the agent itself clones the target repo into its `.work/`, implements,
-   critic-loops, commits and pushes to the target's default branch —
-   authenticated via the `FACTORY_PUSH_TOKEN` git credential rewrite;
+7. the agent itself clones the target repo into its `.work/` and works on the
+   stage's own **WIP branch** `factory/<stage>-wip` — created from the default
+   branch when the remote has none, otherwise continued (with the latest
+   default branch merged into it first); it commits there as it produces
+   artifacts, runs its critic loop against that branch, and only when the
+   critic is satisfied rebases + fast-forward-merges it into the default
+   branch and deletes the remote WIP branch — authenticated via the
+   `FACTORY_PUSH_TOKEN` git credential rewrite;
 8. the job then **asserts the stage delivered**: the default branch must have
    advanced during the stage (a stage that ends on one of its own gates exits 0
    without pushing and is failed here with the agent's own stated reason in its
    log — except `requirements`, which only warns, since its input is the
    operator's to supply);
-9. on success and on failure alike the job then **checkpoints the run** — the
-   target clone (uncommitted work included) and the OpenCode session go to
-   actions/cache and a `resume-<stage>-<target>` artifact — and when the run
-   failed or was cancelled it also pushes the clone's uncommitted work to the
-   target as `factory/<stage>-wip`, so a re-run continues instead of starting
-   over (details in
+9. the job keeps **no checkpoint of its own**: run state lives solely on the
+   target's `factory/<stage>-wip` branch, so a run that died before delivery
+   (credit exhaustion, timeout, stall, cancellation) is continued by the next
+   run's Phase 1 rules (details in
    [operations.md](operations.md#resuming-an-interrupted-stage)).
 
 The model comes from the `PIPELINE_MODEL` variable (e.g.
